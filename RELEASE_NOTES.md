@@ -1,9 +1,5 @@
-# cocoBar v0.7.1
+# cocoBar v0.7.2
 
-- Fixed corner placement: the wider carrying pose no longer keeps the standing cat away from the screen edges.
-- Fixed deleted letters remaining visible in Notes, including overlapping text after Backspace, Delete, or replacing a selection.
-- Fixed the cat jumping between displays while dragging. Dropping keeps the display selected by the pointer.
-- Fixed saved positions and resizing on displays to the left or above the main screen.
-- Improved position recovery when a display is disconnected or rearranged.
+- Notes now render markdown as you type: **bold**, *italic* (including _underscores_), `code`, ~~strikethrough~~, and # headings. The markers stay visible but dimmed, and notes are still stored as plain text, so existing notes keep working unchanged.
 
 Download **cocobar.exe** from the release assets and run it directly. Windows 64-bit; no installer needed. Your existing notes, tasks, and settings are preserved in `%APPDATA%\cocoBar`.

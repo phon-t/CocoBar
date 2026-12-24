@@ -64,7 +64,7 @@ Then just **double-click `cocobar.exe`** to run. That's it!
 | **Add a task** | Open the menu > To Do tab > type a task > click "Add" |
 | **Complete a task** | Click the task's checkbox in the To Do tab (toggles strikethrough) |
 | **Clear tasks** | Open the menu > To Do tab > click "Clear" |
-| **Write a note** | Open the menu > Notes > **+ New note**. Changes autosave; click **Save Note** or press `Ctrl+S` to save immediately. |
+| **Write a note** | Open the menu > Notes > **+ New note**. Changes autosave; click **Save Note** or press `Ctrl+S` to save immediately. Markdown renders as you type: `**bold**`, `*italic*`, `_italic_`, `` `code` ``, `~~strikethrough~~`, and `#` headings. |
 | **Browse saved notes** | Notes appear as cards with a title, preview, and saved date/time. When there are more than three notes, the page arrows browse older cards; "Page 1 of 2" shows your current page. |
 | **Browse more tasks** | When there are more than eight tasks, use the arrows below the list to change pages. Page controls stay hidden while everything fits on one page. |
 | **Edit a note** | Click its card or **Edit**, then use **All notes** to return to the collection. |
@@ -108,6 +108,7 @@ All shortcuts use **Ctrl+Alt**:
 - **Resize** -- typed size input (100–500 px) plus scroll-wheel stepping and hotkeys
 - **To-do List** -- add with Enter, complete, delete individual tasks, and browse every task using page controls; saved between sessions
 - **Note Cards** -- separate notes with title/preview cards, saved dates, creation dates in the editor, paging, edit/delete/undo, and `Ctrl+N` for a new note
+- **Markdown notes** -- bold, italic, code, strikethrough, and headings render live in the editor while the note stays stored as plain text
 - **Reliable note saving** -- autosave after a short typing pause, immediate save on close, Unicode and multiline support, and visible save/error feedback
 - **System tray** -- lives quietly in your taskbar
 - **Always on top** -- optional, toggleable

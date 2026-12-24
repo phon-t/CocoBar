@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows_sys::Win32::System::SystemServices::{SS_CENTER, SS_LEFT};
 use windows_sys::Win32::UI::Controls::{
     SetScrollInfo, BST_CHECKED, DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_DISABLED, ODS_FOCUS,
@@ -285,6 +285,194 @@ fn wstr(s: &'static str) -> *const u16 {
     let ptr = boxed.as_ptr();
     map.insert(s.to_string(), boxed);
     ptr
+}
+
+
+// ---------------------------------------------------------------------------
+// Markdown formatting in the note editor.
+//
+// The editor is a RichEdit control (RICHEDIT50W from Msftedit.dll) when that
+// library loads, falling back to a plain EDIT otherwise. The stored text
+// stays raw markdown; formatting is repainted over it on every change by
+// notes::markdown_spans, with the marker characters dimmed. windows-sys does
+// not ship RichEdit bindings, so the few messages/structs used are defined
+// here (values from richedit.h).
+// ---------------------------------------------------------------------------
+
+const EM_EXGETSEL: u32 = 0x0434;
+const EM_EXSETSEL: u32 = 0x0437;
+const EM_SETBKGNDCOLOR: u32 = 0x0443;
+const EM_SETCHARFORMAT: u32 = 0x0444;
+const EM_SETEVENTMASK: u32 = 0x0445;
+const EM_GETSCROLLPOS: u32 = 0x04DD;
+const EM_SETSCROLLPOS: u32 = 0x04DE;
+const ENM_CHANGE: usize = 0x0000_0001;
+const SCF_SELECTION: usize = 0x0001;
+
+const CFM_BOLD: u32 = 0x0000_0001;
+const CFM_ITALIC: u32 = 0x0000_0002;
+const CFM_STRIKEOUT: u32 = 0x0000_0008;
+const CFM_SIZE: u32 = 0x8000_0000;
+const CFM_COLOR: u32 = 0x4000_0000;
+const CFM_FACE: u32 = 0x2000_0000;
+const CFM_BACKCOLOR: u32 = 0x0400_0000;
+const CFE_BOLD: u32 = 0x0000_0001;
+const CFE_ITALIC: u32 = 0x0000_0002;
+const CFE_STRIKEOUT: u32 = 0x0000_0008;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CharRange {
+    cp_min: i32,
+    cp_max: i32,
+}
+
+#[repr(C)]
+struct CharFormat2W {
+    cb_size: u32,
+    dw_mask: u32,
+    dw_effects: u32,
+    y_height: i32,
+    y_offset: i32,
+    cr_text_color: u32,
+    b_char_set: u8,
+    b_pitch_and_family: u8,
+    sz_face_name: [u16; 32],
+    w_weight: u16,
+    s_spacing: i16,
+    cr_back_color: u32,
+    lcid: u32,
+    dw_reserved: u32,
+    s_style: i16,
+    w_kerning: u16,
+    b_underline_type: u8,
+    b_animation: u8,
+    b_rev_author: u8,
+    b_underline_color: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<CharFormat2W>() == 116);
+
+static RICH_EDIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FORMATTING_NOTES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Load Msftedit.dll once; returns the window class to create the editor with.
+fn notes_editor_class() -> &'static str {
+    use std::sync::atomic::Ordering;
+    static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !TRIED.swap(true, Ordering::SeqCst) {
+        let loaded = unsafe { !LoadLibraryW(wstr("Msftedit.dll")).is_null() };
+        RICH_EDIT.store(loaded, Ordering::SeqCst);
+    }
+    if RICH_EDIT.load(Ordering::SeqCst) {
+        "RICHEDIT50W"
+    } else {
+        "EDIT"
+    }
+}
+
+fn char_format(
+    effects: u32,
+    height_twips: i32,
+    color: u32,
+    back_color: u32,
+    face: &str,
+) -> CharFormat2W {
+    let mut fmt = CharFormat2W {
+        cb_size: std::mem::size_of::<CharFormat2W>() as u32,
+        dw_mask: CFM_BOLD | CFM_ITALIC | CFM_STRIKEOUT | CFM_SIZE | CFM_COLOR | CFM_FACE
+            | CFM_BACKCOLOR,
+        dw_effects: effects,
+        y_height: height_twips,
+        y_offset: 0,
+        cr_text_color: color,
+        b_char_set: 1, // DEFAULT_CHARSET
+        b_pitch_and_family: 0,
+        sz_face_name: [0; 32],
+        w_weight: 0,
+        s_spacing: 0,
+        cr_back_color: back_color,
+        lcid: 0,
+        dw_reserved: 0,
+        s_style: 0,
+        w_kerning: 0,
+        b_underline_type: 0,
+        b_animation: 0,
+        b_rev_author: 0,
+        b_underline_color: 0,
+    };
+    for (slot, unit) in fmt.sz_face_name.iter_mut().zip(face.encode_utf16()) {
+        *slot = unit;
+    }
+    fmt
+}
+
+/// Repaint markdown formatting over the note editor's raw text, preserving
+/// the selection and scroll position. No-op for the plain EDIT fallback.
+unsafe fn format_notes_editor(editor: HWND) {
+    use std::sync::atomic::Ordering;
+    if editor.is_null()
+        || !RICH_EDIT.load(Ordering::SeqCst)
+        || FORMATTING_NOTES.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let text = get_ctl_text(editor);
+    let spans = super::notes::markdown_spans(&text);
+    let mut selection = CharRange { cp_min: 0, cp_max: 0 };
+    SendMessageW(editor, EM_EXGETSEL, 0, &mut selection as *mut CharRange as LPARAM);
+    let mut scroll = POINT { x: 0, y: 0 };
+    SendMessageW(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut POINT as LPARAM);
+
+    SendMessageW(editor, WM_SETREDRAW, 0, 0);
+    SendMessageW(editor, EM_SETEVENTMASK, 0, 0);
+    let apply = |start: i32, end: i32, fmt: &CharFormat2W| {
+        let range = CharRange { cp_min: start, cp_max: end };
+        SendMessageW(editor, EM_EXSETSEL, 0, &range as *const CharRange as LPARAM);
+        SendMessageW(
+            editor,
+            EM_SETCHARFORMAT,
+            SCF_SELECTION,
+            fmt as *const CharFormat2W as LPARAM,
+        );
+    };
+    // Base style first (Segoe UI 13px = 195 twips), then each span.
+    let base = char_format(0, 195, CLR_TXT, CLR_WHITE, "Segoe UI");
+    apply(0, -1, &base);
+    for span in spans {
+        let fmt = match span.kind {
+            super::notes::MdKind::Bold => char_format(CFE_BOLD, 195, CLR_TXT, CLR_WHITE, "Segoe UI"),
+            super::notes::MdKind::Italic => {
+                char_format(CFE_ITALIC, 195, CLR_TXT, CLR_WHITE, "Segoe UI")
+            }
+            super::notes::MdKind::Strike => {
+                char_format(CFE_STRIKEOUT, 195, CLR_TXT_DIM, CLR_WHITE, "Segoe UI")
+            }
+            super::notes::MdKind::Code => {
+                char_format(0, 180, rgb(0x9D3B8F), rgb(0xF1F5F9), "Consolas")
+            }
+            super::notes::MdKind::Heading(1) => {
+                char_format(CFE_BOLD, 300, CLR_TXT, CLR_WHITE, "Segoe UI")
+            }
+            super::notes::MdKind::Heading(2) => {
+                char_format(CFE_BOLD, 255, CLR_TXT, CLR_WHITE, "Segoe UI")
+            }
+            super::notes::MdKind::Heading(_) => {
+                char_format(CFE_BOLD, 225, CLR_TXT, CLR_WHITE, "Segoe UI")
+            }
+            super::notes::MdKind::Marker => {
+                char_format(0, 195, CLR_CHK, CLR_WHITE, "Segoe UI")
+            }
+        };
+        apply(span.start as i32, span.end as i32, &fmt);
+    }
+    SendMessageW(editor, EM_EXSETSEL, 0, &selection as *const CharRange as LPARAM);
+    SendMessageW(editor, EM_SETSCROLLPOS, 0, &scroll as *const POINT as LPARAM);
+    SendMessageW(editor, EM_SETEVENTMASK, 0, ENM_CHANGE as LPARAM);
+    SendMessageW(editor, WM_SETREDRAW, 1, 0);
+    InvalidateRect(editor, std::ptr::null(), 0);
+    FORMATTING_NOTES.store(false, Ordering::SeqCst);
 }
 
 fn in_pill(x: i32, y: i32, cx: i32) -> bool {
@@ -591,10 +779,10 @@ unsafe fn create_menu_controls(hwnd: HWND) {
         font,
     );
 
-    make_ctl(
+    let notes_editor = make_ctl(
         hwnd,
         ED_NOTES,
-        "EDIT",
+        notes_editor_class(),
         "",
         22,
         82,
@@ -603,6 +791,13 @@ unsafe fn create_menu_controls(hwnd: HWND) {
         0x0004 | 0x0040 | 0x1000 | 0x00200000 | 0x0100,
         font,
     );
+    if RICH_EDIT.load(std::sync::atomic::Ordering::SeqCst) {
+        // RichEdit sends no EN_CHANGE until asked, and paints its own
+        // background instead of answering WM_CTLCOLOREDIT.
+        SendMessageW(notes_editor, EM_SETEVENTMASK, 0, ENM_CHANGE as LPARAM);
+        SendMessageW(notes_editor, EM_SETBKGNDCOLOR, 0, CLR_WHITE as LPARAM);
+        SendMessageW(notes_editor, EM_SETLIMITTEXT, 0x7ffffffe, 0);
+    }
     make_ctl(
         hwnd,
         HINT_NOTES,
@@ -1445,6 +1640,7 @@ pub(crate) fn refresh_notes(app: &super::App) {
         if !c.is_null() {
             let text = app.note.replace("\r\n", "\n").replace('\n', "\r\n");
             SetWindowTextW(c, wide(&text).as_ptr());
+            format_notes_editor(c);
         }
     }
 }
@@ -1684,7 +1880,13 @@ pub(crate) unsafe extern "system" fn menu_wnd_proc(
                         && app.notes_editor_open
                         && app.menu_hwnd == hwnd
                     {
-                        let note = get_ctl_text(lparam as HWND);
+                        // RichEdit reports paragraph breaks as bare \r;
+                        // keep the stored \r\n convention either way.
+                        let note = get_ctl_text(lparam as HWND)
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n")
+                            .replace('\n', "\r\n");
+                        format_notes_editor(lparam as HWND);
                         if app.note != note {
                             app.note = note;
                             app.data_dirty = true;
