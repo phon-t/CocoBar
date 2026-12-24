@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and upload assets to
+        required: true
+        default: v0.7.2
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item target/release/cocobar.exe cocobar.exe
+          $hash = (Get-FileHash cocobar.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  cocobar.exe" | Out-File -Encoding ascii SHA256SUMS.txt
+      - name: Upload release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload ${{ inputs.tag }} cocobar.exe SHA256SUMS.txt --clobber
