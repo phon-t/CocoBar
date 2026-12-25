@@ -329,6 +329,13 @@ const CFE_STRIKEOUT: u32 = 0x0000_0008;
 const CFE_HIDDEN: u32 = 0x0000_0100;
 
 #[repr(C)]
+struct NmHdr {
+    hwnd_from: HWND,
+    id_from: usize,
+    code: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct CharRange {
     cp_min: i32,
@@ -1959,13 +1966,13 @@ pub(crate) unsafe extern "system" fn menu_wnd_proc(
             WM_NOTIFY => {
                 // EN_SELCHANGE (RichEdit): caret/selection moved, so which
                 // markers are revealed may have changed.
-                let header = &*(lparam as *const NMHDR);
-                if header.idFrom == ED_NOTES as usize
+                let header = &*(lparam as *const NmHdr);
+                if header.id_from == ED_NOTES as usize
                     && header.code == EN_SELCHANGE
                     && app.notes_editor_open
                     && app.menu_hwnd == hwnd
                 {
-                    format_notes_editor(header.hwndFrom, false);
+                    format_notes_editor(header.hwnd_from, false);
                 }
                 0
             }
@@ -2653,19 +2660,6 @@ pub(crate) unsafe extern "system" fn customize_wnd_proc(
                 0
             }
             WM_HSCROLL => 0,
-            WM_NOTIFY => {
-                // EN_SELCHANGE (RichEdit): caret/selection moved, so which
-                // markers are revealed may have changed.
-                let header = &*(lparam as *const NMHDR);
-                if header.idFrom == ED_NOTES as usize
-                    && header.code == EN_SELCHANGE
-                    && app.notes_editor_open
-                    && app.menu_hwnd == hwnd
-                {
-                    format_notes_editor(header.hwndFrom, false);
-                }
-                0
-            }
             WM_DRAWITEM => draw_button(lparam),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
                 control_colors(msg, wparam, lparam)
@@ -3293,19 +3287,6 @@ pub(crate) unsafe extern "system" fn settings_wnd_proc(
                 0
             }
             WM_ERASEBKGND => 1,
-            WM_NOTIFY => {
-                // EN_SELCHANGE (RichEdit): caret/selection moved, so which
-                // markers are revealed may have changed.
-                let header = &*(lparam as *const NMHDR);
-                if header.idFrom == ED_NOTES as usize
-                    && header.code == EN_SELCHANGE
-                    && app.notes_editor_open
-                    && app.menu_hwnd == hwnd
-                {
-                    format_notes_editor(header.hwndFrom, false);
-                }
-                0
-            }
             WM_DRAWITEM => draw_button(lparam),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
                 control_colors(msg, wparam, lparam)
