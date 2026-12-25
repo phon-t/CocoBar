@@ -119,7 +119,9 @@ mod tests {
 // The editor keeps the raw markdown as the stored text and only paints
 // formatting over it, so this parser reports character ranges (in UTF-16
 // code units, matching Win32 RichEdit positions) for the content of each
-// span and for the marker characters themselves (painted dimmed). Unclosed
+// span and for the marker characters themselves. Markers are hidden in the
+// editor unless the caret/selection touches the span's outer range (markers
+// included), so each span also reports that outer range. Unclosed
 // markers are left alone, and underscores inside words such as
 // snake_case_words do not start or end emphasis.
 // ---------------------------------------------------------------------------
@@ -139,6 +141,11 @@ pub(crate) struct MdSpan {
     pub start: usize,
     pub end: usize,
     pub kind: MdKind,
+    /// Full range of the enclosing markdown construct, markers included.
+    /// For a heading this is the marker plus the heading text; for inline
+    /// spans it runs from the opening marker to the closing marker.
+    pub outer_start: usize,
+    pub outer_end: usize,
 }
 
 pub(crate) fn markdown_spans(text: &str) -> Vec<MdSpan> {
@@ -173,12 +180,22 @@ pub(crate) fn markdown_spans(text: &str) -> Vec<MdSpan> {
     spans
 }
 
-fn push_span(spans: &mut Vec<MdSpan>, offsets: &[usize], start: usize, end: usize, kind: MdKind) {
+fn push_span(
+    spans: &mut Vec<MdSpan>,
+    offsets: &[usize],
+    start: usize,
+    end: usize,
+    kind: MdKind,
+    outer_start: usize,
+    outer_end: usize,
+) {
     if start < end {
         spans.push(MdSpan {
             start: offsets[start],
             end: offsets[end],
             kind,
+            outer_start: offsets[outer_start],
+            outer_end: offsets[outer_end],
         });
     }
 }
@@ -194,13 +211,23 @@ fn parse_line(
     // Heading: 1-3 '#' at the start of the line followed by a space.
     let hashes = chars[start..end].iter().take_while(|&&c| c == '#').count();
     if (1..=3).contains(&hashes) && chars.get(start + hashes) == Some(&' ') {
-        push_span(spans, offsets, start, start + hashes + 1, MdKind::Marker);
+        push_span(
+            spans,
+            offsets,
+            start,
+            start + hashes + 1,
+            MdKind::Marker,
+            start,
+            end,
+        );
         push_span(
             spans,
             offsets,
             start + hashes + 1,
             end,
             MdKind::Heading(hashes as u8),
+            start,
+            end,
         );
         content_start = start + hashes + 1;
     }
@@ -274,14 +301,38 @@ fn parse_inline(
             i += mlen;
             continue;
         };
-        push_span(spans, offsets, i, content_start, MdKind::Marker);
-        push_span(spans, offsets, content_start, close, kind);
-        push_span(spans, offsets, close, close + mlen, MdKind::Marker);
+        push_span(
+            spans,
+            offsets,
+            i,
+            content_start,
+            MdKind::Marker,
+            i,
+            close + mlen,
+        );
+        push_span(spans, offsets, content_start, close, kind, i, close + mlen);
+        push_span(
+            spans,
+            offsets,
+            close,
+            close + mlen,
+            MdKind::Marker,
+            i,
+            close + mlen,
+        );
         if recurse {
             parse_inline(chars, content_start, close, offsets, spans);
         }
         i = close + mlen;
     }
+}
+
+/// Whether a span's markers should be shown for the given selection
+/// (UTF-16 offsets, caret when start == end): shown when the selection
+/// touches the span's outer range, boundaries included, so clicking into
+/// formatted text or arrowing onto its edge reveals the markers for editing.
+pub(crate) fn markers_revealed(span: &MdSpan, sel_start: usize, sel_end: usize) -> bool {
+    sel_start <= span.outer_end && sel_end >= span.outer_start
 }
 
 #[cfg(test)]
@@ -349,6 +400,7 @@ mod markdown_tests {
         // The cat is two UTF-16 units, so "**" starts at unit 3.
         let first = markdown_spans(text)[0];
         assert_eq!((first.start, first.end, first.kind), (3, 5, MdKind::Marker));
+        assert_eq!((first.outer_start, first.outer_end), (3, 9));
     }
 
     #[test]
@@ -357,5 +409,87 @@ mod markdown_tests {
         assert_eq!(content(text, MdKind::Heading(1)), ["Plan"]);
         assert_eq!(content(text, MdKind::Bold), ["milk"]);
         assert_eq!(content(text, MdKind::Italic), ["later"]);
+    }
+}
+
+#[cfg(test)]
+mod marker_reveal_tests {
+    use super::*;
+
+    #[test]
+    fn markers_hidden_unless_caret_touches_span() {
+        // "**hi** helllo hii_test_": bold outer 0..6, italic outer 17..23.
+        let spans = markdown_spans("**hi** helllo hii_test_");
+        let markers: Vec<&MdSpan> = spans.iter().filter(|s| s.kind == MdKind::Marker).collect();
+        assert_eq!(markers.len(), 4);
+        // Caret in plain text between the spans: everything hidden.
+        assert!(markers.iter().all(|m| !markers_revealed(m, 10, 10)));
+        // Caret inside "hi": only the bold markers show.
+        assert!(markers_revealed(markers[0], 3, 3));
+        assert!(markers_revealed(markers[1], 3, 3));
+        assert!(!markers_revealed(markers[2], 3, 3));
+        // Caret on the boundaries reveals too (editing the markers).
+        assert!(markers_revealed(markers[0], 0, 0));
+        assert!(markers_revealed(markers[1], 6, 6));
+        assert!(markers_revealed(markers[2], 23, 23));
+        // A selection overlapping a span reveals its markers.
+        assert!(markers_revealed(markers[2], 15, 18));
+        assert!(!markers_revealed(markers[0], 15, 18));
+    }
+
+    #[test]
+    fn heading_marker_outer_range_covers_the_line() {
+        let spans = markdown_spans("# Title\nbody");
+        let marker = spans.iter().find(|s| s.kind == MdKind::Marker).unwrap();
+        assert_eq!((marker.start, marker.end), (0, 2));
+        assert_eq!((marker.outer_start, marker.outer_end), (0, 7));
+        assert!(!markers_revealed(marker, 9, 9));
+        assert!(markers_revealed(marker, 5, 5));
+    }
+}
+
+#[cfg(test)]
+mod all_formats_hide_tests {
+    use super::*;
+
+    #[test]
+    fn every_format_marker_hides_and_reveals() {
+        // One of each: heading, bold, star-italic, underscore-italic,
+        // code, strikethrough. Every marker must belong to an outer range
+        // covering its content, hide when the caret is in plain text, and
+        // reveal when the caret is inside its own span.
+        let text = "# Head\n**bold** *star* _under_ `code` ~~strike~~ plain";
+        let spans = markdown_spans(text);
+        let markers: Vec<&MdSpan> = spans.iter().filter(|s| s.kind == MdKind::Marker).collect();
+        // heading 1 + bold 2 + star 2 + under 2 + code 2 + strike 2
+        assert_eq!(markers.len(), 11);
+        let plain_caret = text.encode_utf16().count() - 2; // inside "plain"
+        for marker in &markers {
+            assert!(marker.outer_start <= marker.start && marker.end <= marker.outer_end);
+            assert!(
+                !markers_revealed(marker, plain_caret, plain_caret),
+                "marker at {} should hide",
+                marker.start
+            );
+            let inside = (marker.outer_start + marker.outer_end) / 2;
+            assert!(
+                markers_revealed(marker, inside, inside),
+                "marker at {} should reveal",
+                marker.start
+            );
+        }
+        // Each content kind is present exactly once.
+        for kind in [
+            MdKind::Heading(1),
+            MdKind::Bold,
+            MdKind::Code,
+            MdKind::Strike,
+        ] {
+            assert_eq!(spans.iter().filter(|s| s.kind == kind).count(), 1, "{kind:?}");
+        }
+        assert_eq!(
+            spans.iter().filter(|s| s.kind == MdKind::Italic).count(),
+            2
+        );
     }
 }

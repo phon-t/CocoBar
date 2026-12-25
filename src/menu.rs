@@ -293,8 +293,12 @@ fn wstr(s: &'static str) -> *const u16 {
 //
 // The editor is a RichEdit control (RICHEDIT50W from Msftedit.dll) when that
 // library loads, falling back to a plain EDIT otherwise. The stored text
-// stays raw markdown; formatting is repainted over it on every change by
-// notes::markdown_spans, with the marker characters dimmed. windows-sys does
+// stays raw markdown; formatting is repainted over it on every change and
+// selection move by notes::markdown_spans. Marker characters are hidden
+// (CFE_HIDDEN) so formatted text looks clean, and revealed dimmed only
+// while the caret/selection touches their span, Typora-style, so they can
+// still be edited. RichEdit character positions count hidden characters,
+// so parser offsets need no adjustment. windows-sys does
 // not ship RichEdit bindings, so the few messages/structs used are defined
 // here (values from richedit.h).
 // ---------------------------------------------------------------------------
@@ -307,6 +311,8 @@ const EM_SETEVENTMASK: u32 = 0x0445;
 const EM_GETSCROLLPOS: u32 = 0x04DD;
 const EM_SETSCROLLPOS: u32 = 0x04DE;
 const ENM_CHANGE: usize = 0x0000_0001;
+const ENM_SELCHANGE: usize = 0x0008_0000;
+const EN_SELCHANGE: u32 = 0x0702;
 const SCF_SELECTION: usize = 0x0001;
 
 const CFM_BOLD: u32 = 0x0000_0001;
@@ -316,9 +322,11 @@ const CFM_SIZE: u32 = 0x8000_0000;
 const CFM_COLOR: u32 = 0x4000_0000;
 const CFM_FACE: u32 = 0x2000_0000;
 const CFM_BACKCOLOR: u32 = 0x0400_0000;
+const CFM_HIDDEN: u32 = 0x0000_0100;
 const CFE_BOLD: u32 = 0x0000_0001;
 const CFE_ITALIC: u32 = 0x0000_0002;
 const CFE_STRIKEOUT: u32 = 0x0000_0008;
+const CFE_HIDDEN: u32 = 0x0000_0100;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -381,7 +389,13 @@ fn char_format(
 ) -> CharFormat2W {
     let mut fmt = CharFormat2W {
         cb_size: std::mem::size_of::<CharFormat2W>() as u32,
-        dw_mask: CFM_BOLD | CFM_ITALIC | CFM_STRIKEOUT | CFM_SIZE | CFM_COLOR | CFM_FACE
+        dw_mask: CFM_BOLD
+            | CFM_ITALIC
+            | CFM_STRIKEOUT
+            | CFM_HIDDEN
+            | CFM_SIZE
+            | CFM_COLOR
+            | CFM_FACE
             | CFM_BACKCOLOR,
         dw_effects: effects,
         y_height: height_twips,
@@ -408,9 +422,16 @@ fn char_format(
     fmt
 }
 
+/// Last (text, per-marker hidden flags) painted, so selection moves that do
+/// not change which markers are revealed skip the repaint (no flicker).
+static LAST_NOTES_FORMAT: Mutex<Option<(String, Vec<bool>)>> = Mutex::new(None);
+
 /// Repaint markdown formatting over the note editor's raw text, preserving
-/// the selection and scroll position. No-op for the plain EDIT fallback.
-unsafe fn format_notes_editor(editor: HWND) {
+/// the selection and scroll position. Markers are hidden unless the
+/// selection touches their span. `force` repaints even when nothing looks
+/// changed (after the text was set programmatically, which resets all
+/// formatting). No-op for the plain EDIT fallback.
+unsafe fn format_notes_editor(editor: HWND, force: bool) {
     use std::sync::atomic::Ordering;
     if editor.is_null()
         || !RICH_EDIT.load(Ordering::SeqCst)
@@ -422,6 +443,26 @@ unsafe fn format_notes_editor(editor: HWND) {
     let spans = super::notes::markdown_spans(&text);
     let mut selection = CharRange { cp_min: 0, cp_max: 0 };
     SendMessageW(editor, EM_EXGETSEL, 0, &mut selection as *mut CharRange as LPARAM);
+    let (sel_start, sel_end) = (
+        selection.cp_min.min(selection.cp_max).max(0) as usize,
+        selection.cp_min.max(selection.cp_max).max(0) as usize,
+    );
+    let hidden: Vec<bool> = spans
+        .iter()
+        .filter(|span| span.kind == super::notes::MdKind::Marker)
+        .map(|span| !super::notes::markers_revealed(span, sel_start, sel_end))
+        .collect();
+    if !force {
+        if let Ok(last) = LAST_NOTES_FORMAT.lock() {
+            if last.as_ref() == Some(&(text.clone(), hidden.clone())) {
+                FORMATTING_NOTES.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+    if let Ok(mut last) = LAST_NOTES_FORMAT.lock() {
+        *last = Some((text, hidden));
+    }
     let mut scroll = POINT { x: 0, y: 0 };
     SendMessageW(editor, EM_GETSCROLLPOS, 0, &mut scroll as *mut POINT as LPARAM);
 
@@ -462,14 +503,23 @@ unsafe fn format_notes_editor(editor: HWND) {
                 char_format(CFE_BOLD, 225, CLR_TXT, CLR_WHITE, "Segoe UI")
             }
             super::notes::MdKind::Marker => {
-                char_format(0, 195, CLR_CHK, CLR_WHITE, "Segoe UI")
+                if super::notes::markers_revealed(&span, sel_start, sel_end) {
+                    char_format(0, 195, CLR_CHK, CLR_WHITE, "Segoe UI")
+                } else {
+                    char_format(CFE_HIDDEN, 195, CLR_CHK, CLR_WHITE, "Segoe UI")
+                }
             }
         };
         apply(span.start as i32, span.end as i32, &fmt);
     }
     SendMessageW(editor, EM_EXSETSEL, 0, &selection as *const CharRange as LPARAM);
     SendMessageW(editor, EM_SETSCROLLPOS, 0, &scroll as *const POINT as LPARAM);
-    SendMessageW(editor, EM_SETEVENTMASK, 0, ENM_CHANGE as LPARAM);
+    SendMessageW(
+        editor,
+        EM_SETEVENTMASK,
+        0,
+        (ENM_CHANGE | ENM_SELCHANGE) as LPARAM,
+    );
     SendMessageW(editor, WM_SETREDRAW, 1, 0);
     InvalidateRect(editor, std::ptr::null(), 0);
     FORMATTING_NOTES.store(false, Ordering::SeqCst);
@@ -792,9 +842,14 @@ unsafe fn create_menu_controls(hwnd: HWND) {
         font,
     );
     if RICH_EDIT.load(std::sync::atomic::Ordering::SeqCst) {
-        // RichEdit sends no EN_CHANGE until asked, and paints its own
-        // background instead of answering WM_CTLCOLOREDIT.
-        SendMessageW(notes_editor, EM_SETEVENTMASK, 0, ENM_CHANGE as LPARAM);
+        // RichEdit sends no EN_CHANGE/EN_SELCHANGE until asked, and paints
+        // its own background instead of answering WM_CTLCOLOREDIT.
+        SendMessageW(
+            notes_editor,
+            EM_SETEVENTMASK,
+            0,
+            (ENM_CHANGE | ENM_SELCHANGE) as LPARAM,
+        );
         SendMessageW(notes_editor, EM_SETBKGNDCOLOR, 0, CLR_WHITE as LPARAM);
         SendMessageW(notes_editor, EM_SETLIMITTEXT, 0x7ffffffe, 0);
     }
@@ -1640,7 +1695,7 @@ pub(crate) fn refresh_notes(app: &super::App) {
         if !c.is_null() {
             let text = app.note.replace("\r\n", "\n").replace('\n', "\r\n");
             SetWindowTextW(c, wide(&text).as_ptr());
-            format_notes_editor(c);
+            format_notes_editor(c, true);
         }
     }
 }
@@ -1886,7 +1941,7 @@ pub(crate) unsafe extern "system" fn menu_wnd_proc(
                             .replace("\r\n", "\n")
                             .replace('\r', "\n")
                             .replace('\n', "\r\n");
-                        format_notes_editor(lparam as HWND);
+                        format_notes_editor(lparam as HWND, false);
                         if app.note != note {
                             app.note = note;
                             app.data_dirty = true;
@@ -1898,6 +1953,19 @@ pub(crate) unsafe extern "system" fn menu_wnd_proc(
                 }
                 if code == BN_CLICKED as usize {
                     handle_command(app, id);
+                }
+                0
+            }
+            WM_NOTIFY => {
+                // EN_SELCHANGE (RichEdit): caret/selection moved, so which
+                // markers are revealed may have changed.
+                let header = &*(lparam as *const NMHDR);
+                if header.idFrom == ED_NOTES as usize
+                    && header.code == EN_SELCHANGE
+                    && app.notes_editor_open
+                    && app.menu_hwnd == hwnd
+                {
+                    format_notes_editor(header.hwndFrom, false);
                 }
                 0
             }
@@ -2585,6 +2653,19 @@ pub(crate) unsafe extern "system" fn customize_wnd_proc(
                 0
             }
             WM_HSCROLL => 0,
+            WM_NOTIFY => {
+                // EN_SELCHANGE (RichEdit): caret/selection moved, so which
+                // markers are revealed may have changed.
+                let header = &*(lparam as *const NMHDR);
+                if header.idFrom == ED_NOTES as usize
+                    && header.code == EN_SELCHANGE
+                    && app.notes_editor_open
+                    && app.menu_hwnd == hwnd
+                {
+                    format_notes_editor(header.hwndFrom, false);
+                }
+                0
+            }
             WM_DRAWITEM => draw_button(lparam),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
                 control_colors(msg, wparam, lparam)
@@ -3212,6 +3293,19 @@ pub(crate) unsafe extern "system" fn settings_wnd_proc(
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_NOTIFY => {
+                // EN_SELCHANGE (RichEdit): caret/selection moved, so which
+                // markers are revealed may have changed.
+                let header = &*(lparam as *const NMHDR);
+                if header.idFrom == ED_NOTES as usize
+                    && header.code == EN_SELCHANGE
+                    && app.notes_editor_open
+                    && app.menu_hwnd == hwnd
+                {
+                    format_notes_editor(header.hwndFrom, false);
+                }
+                0
+            }
             WM_DRAWITEM => draw_button(lparam),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
                 control_colors(msg, wparam, lparam)

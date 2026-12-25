@@ -64,7 +64,7 @@ Then just **double-click `cocobar.exe`** to run. That's it!
 | **Add a task** | Open the menu > To Do tab > type a task > click "Add" |
 | **Complete a task** | Click the task's checkbox in the To Do tab (toggles strikethrough) |
 | **Clear tasks** | Open the menu > To Do tab > click "Clear" |
-| **Write a note** | Open the menu > Notes > **+ New note**. Changes autosave; click **Save Note** or press `Ctrl+S` to save immediately. Markdown renders as you type: `**bold**`, `*italic*`, `_italic_`, `` `code` ``, `~~strikethrough~~`, and `#` headings. |
+| **Write a note** | Open the menu > Notes > **+ New note**. Changes autosave; click **Save Note** or press `Ctrl+S` to save immediately. Markdown renders as you type: `**bold**`, `*italic*`, `_italic_`, `` `code` ``, `~~strikethrough~~`, and `#` headings. The markers hide while you read and reappear when your cursor is in the formatted text. |
 | **Browse saved notes** | Notes appear as cards with a title, preview, and saved date/time. When there are more than three notes, the page arrows browse older cards; "Page 1 of 2" shows your current page. |
 | **Browse more tasks** | When there are more than eight tasks, use the arrows below the list to change pages. Page controls stay hidden while everything fits on one page. |
 | **Edit a note** | Click its card or **Edit**, then use **All notes** to return to the collection. |
